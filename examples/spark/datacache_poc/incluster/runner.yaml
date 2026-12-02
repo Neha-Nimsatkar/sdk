@@ -1,0 +1,93 @@
+# Long-running benchmark runner in the namespace the benchmark uses (default).
+# Set the image, then:
+#   kubectl apply -f runner.yaml
+#   kubectl exec -it datacache-bench -- python benchmark.py run --path push ...
+#   kubectl cp datacache-bench:/sdk/examples/spark/datacache_poc/results/results.csv results.csv
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: datacache-bench
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: datacache-bench
+  namespace: default
+rules:
+  - apiGroups: ["trainer.kubeflow.org"]
+    resources: ["trainjobs"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: ["sparkoperator.k8s.io"]
+    resources: ["sparkconnects"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods", "services", "events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: ["leaderworkerset.x-k8s.io"]
+    resources: ["leaderworkersets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["jobset.x-k8s.io"]
+    resources: ["jobsets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: datacache-bench
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: datacache-bench
+subjects:
+  - kind: ServiceAccount
+    name: datacache-bench
+    namespace: default
+---
+# TrainerClient reads the cluster-scoped runtime when it creates a TrainJob.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: datacache-bench
+rules:
+  - apiGroups: ["trainer.kubeflow.org"]
+    resources: ["clustertrainingruntimes"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: datacache-bench
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: datacache-bench
+subjects:
+  - kind: ServiceAccount
+    name: datacache-bench
+    namespace: default
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: datacache-bench
+  namespace: default
+spec:
+  serviceAccountName: datacache-bench
+  containers:
+    - name: bench
+      image: REPLACE_ME/datacache-bench:poc
+      imagePullPolicy: Always
+      env:
+        - name: SPARK_IMAGE
+          value: REPLACE_ME/spark-s3-iceberg:4.0.4
+      resources:
+        requests: {cpu: "2", memory: 8Gi}
+        limits: {memory: 32Gi}
