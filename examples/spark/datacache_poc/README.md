@@ -105,6 +105,23 @@ Spark session already warm. The numbers are indicative, not a benchmark.
   timed after a warm-up query.
 - Create the larger data set with `NUM_REVIEWS=50000 python 01_create_raw_reviews.py`.
 
+## Running the benchmark inside a cluster
+
+`benchmark.py` can run from a laptop against a local Kind cluster. On a remote cluster,
+run it as a pod: with Spark Connect, the push path collects the data into the client
+before it pushes it, so a laptop client sends the data across the network twice.
+
+1. Build and push the runner image from the SDK repository root:
+   `docker buildx build -f examples/spark/datacache_poc/incluster/Dockerfile -t <registry>/datacache-bench:poc --push .`
+2. Set the two `REPLACE_ME` images in `incluster/runner.yaml` and apply it.
+3. Run the benchmark in the pod, for example
+   `kubectl exec -it datacache-bench -- python benchmark.py run --path push --rows 1000000`.
+   In the pod, the push goes to the cache Service directly (no port-forward).
+4. Copy the results out:
+   `kubectl cp datacache-bench:/sdk/examples/spark/datacache_poc/results/results.csv results.csv`.
+
+To try a changed `benchmark.py` without rebuilding, copy it in with `kubectl cp`.
+
 ## Known limits
 
 - The head holds all pushed rows in memory while it splits them.
