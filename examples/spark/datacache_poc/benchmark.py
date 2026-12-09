@@ -482,6 +482,247 @@ def run(args) -> None:
         close_session(client, spark, before)
 
 
+CACHE_IMAGE = os.getenv("CACHE_IMAGE", "docker.io/library/data-cache:dev4")
+CACHE_S3_ENDPOINT = os.getenv(
+    "CACHE_S3_ENDPOINT", "http://seaweedfs-s3.seaweedfs.svc.cluster.local:8333"
+)
+
+
+def _cache_container(name: str, env: dict, cpu: str, mem: str) -> dict:
+    probe = {
+        "httpGet": {"path": "/ready", "port": 8080},
+        "initialDelaySeconds": 5,
+        "periodSeconds": 10,
+        "timeoutSeconds": 5,
+        "failureThreshold": 3,
+    }
+    return {
+        "name": name,
+        "image": CACHE_IMAGE,
+        "command": [name],
+        "args": ["0.0.0.0", "50051"],
+        "resources": {"limits": {"cpu": cpu, "memory": mem}, "requests": {"cpu": cpu, "memory": mem}},
+        "env": [{"name": k, "value": v} for k, v in env.items()],
+        "ports": [{"containerPort": 50051, "name": "grpc"}, {"containerPort": 8080, "name": "health"}],
+        "readinessProbe": probe,
+    }
+
+
+def deploy_standalone_cache(
+    job_name: str, workers: int, schema: str, table: str, metadata_loc: str | None = None
+) -> None:
+    """Create the data cache on its own (no TrainJob): ServiceAccount, LeaderWorkerSet, Service.
+
+    Same objects the cache initializer creates. METADATA_LOC is set only for the pull path.
+    """
+    env = {
+        "AWS_ENDPOINT_URL": CACHE_S3_ENDPOINT,
+        "AWS_ACCESS_KEY_ID": "any",
+        "AWS_SECRET_ACCESS_KEY": "any",
+        "AWS_REGION": "us-east-1",
+        "AWS_EC2_METADATA_DISABLED": "true",
+        "S3_PATH_STYLE_ACCESS": "true",
+        "TABLE_NAME": table,
+        "SCHEMA_NAME": schema,
+    }
+    if metadata_loc:
+        env["METADATA_LOC"] = metadata_loc
+    name = f"{job_name}-cache"
+    head_mem = os.getenv("CACHE_HEAD_MEM", "4Gi")
+    worker_mem = os.getenv("CACHE_WORKER_MEM", "4Gi")
+    head_cpu = os.getenv("CACHE_HEAD_CPU", "1")
+    worker_cpu = os.getenv("CACHE_WORKER_CPU", "2")
+    items = [
+        {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": name}},
+        {
+            "apiVersion": "leaderworkerset.x-k8s.io/v1",
+            "kind": "LeaderWorkerSet",
+            "metadata": {"name": name},
+            "spec": {
+                "replicas": 1,
+                "leaderWorkerTemplate": {
+                    "size": workers + 1,  # the head plus the workers
+                    "leaderTemplate": {
+                        "metadata": {"labels": {"app": f"{name}-head"}},
+                        "spec": {
+                            "serviceAccountName": name,
+                            "containers": [_cache_container("head", env, head_cpu, head_mem)],
+                        },
+                    },
+                    "workerTemplate": {
+                        "spec": {
+                            "serviceAccountName": name,
+                            "containers": [_cache_container("worker", env, worker_cpu, worker_mem)],
+                        }
+                    },
+                },
+            },
+        },
+        {
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": f"{name}-service"},
+            "spec": {
+                "selector": {"app": f"{name}-head"},
+                "ports": [
+                    {"name": "grpc", "protocol": "TCP", "port": 50051, "targetPort": 50051},
+                    {"name": "health", "protocol": "TCP", "port": 8080, "targetPort": 8080},
+                ],
+            },
+        },
+    ]
+    subprocess.run(
+        ["kubectl", "apply", "-n", NAMESPACE, "-f", "-"],
+        input=json.dumps({"apiVersion": "v1", "kind": "List", "items": items}),
+        text=True,
+        check=True,
+        capture_output=True,
+    )
+
+
+def delete_standalone_cache(job_name: str) -> None:
+    name = f"{job_name}-cache"
+    for kind, obj in (
+        ("leaderworkerset", name),
+        ("service", f"{name}-service"),
+        ("serviceaccount", name),
+    ):
+        subprocess.run(
+            ["kubectl", "delete", kind, obj, "-n", NAMESPACE, "--ignore-not-found"],
+            capture_output=True,
+        )
+
+
+def wait_cache_available(job_name: str, timeout: int = 900) -> float:
+    """Block until the LeaderWorkerSet is Available; return the wall-clock time it was seen."""
+    end = time.time() + timeout
+    while time.time() < end:
+        lws = kubectl_json("get", "leaderworkerset", f"{job_name}-cache")
+        for c in lws.get("status", {}).get("conditions", []):
+            if c["type"] == "Available" and c["status"] == "True":
+                return time.time()
+        time.sleep(1)
+    raise TimeoutError(f"{job_name}-cache not Available")
+
+
+def standalone_cache_ready_s(job_name: str) -> float:
+    """LeaderWorkerSet created -> Available, from Kubernetes timestamps (same as cluster_timings)."""
+    lws = kubectl_json("get", "leaderworkerset", f"{job_name}-cache")
+    available = next(
+        c for c in lws["status"]["conditions"] if c["type"] == "Available" and c["status"] == "True"
+    )
+    return round(utc(available["lastTransitionTime"]) - utc(lws["metadata"]["creationTimestamp"]), 2)
+
+
+def run_standalone(args) -> None:
+    """Benchmark the cache on its own, without a TrainJob.
+
+    pull: clock starts before the Iceberg write, stops when the cache (started with the
+          table's METADATA_LOC) is Available.
+    push: clock starts when the cache is created; Spark collects while it starts; stops
+          when push and seal have finished.
+    """
+    tag = f"r{args.rows}_w{args.workers}_{args.spark}_{args.run}"
+    job_name = "sa-" + tag.replace("_", "-")
+    row = dict.fromkeys(FIELDS, "")
+    row.update(
+        timestamp_utc=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        path=args.path,
+        raw_rows=args.rows,
+        cache_workers=args.workers,
+        trainer_nodes=0,
+        spark=args.spark,
+        run=args.run,
+        train_job=job_name,
+    )
+    notes = ["no-trainjob: standalone LeaderWorkerSet"]
+    pf, deployed = None, False
+    spark_client = SparkClient(backend_config=KubernetesBackendConfig(namespace=NAMESPACE))
+    before = {s.name for s in spark_client.list_sessions()}
+
+    t0 = time.time()
+    client, spark = spark_session(args.memory)
+    row["session_s"] = round(time.time() - t0, 2)
+    try:
+        enriched = enrich(spark, args.rows)
+        if args.spark == "warm":
+            spark.read.json(raw_path(args.rows)).count()  # warm-up, not timed
+
+        if args.path == "pull":
+            table = f"lake.bench.reviews_{tag}"
+            spark.sql("CREATE NAMESPACE IF NOT EXISTS lake.bench")
+            start = time.time()
+            enriched.writeTo(table).using("iceberg").createOrReplace()
+            row["write_s"] = round(time.time() - start, 2)
+            row["enriched_rows"] = enriched.count()
+            metadata_loc = spark.sql(
+                f"SELECT file FROM {table}.metadata_log_entries ORDER BY timestamp DESC LIMIT 1"
+            ).collect()[0]["file"]
+            deploy_standalone_cache(
+                job_name, args.workers, "bench", f"reviews_{tag}", metadata_loc
+            )
+            deployed = True
+            end = wait_cache_available(job_name, args.timeout)
+        else:
+            start = time.time()
+            deploy_standalone_cache(job_name, args.workers, "bench", "reviews")
+            deployed = True
+            # Spark works while the cache starts; this overlap is what push is meant to give.
+            t_collect = time.time()
+            arrow = enriched.toArrow().cast(SCHEMA)
+            row["collect_s"] = round(time.time() - t_collect, 2)
+            row["enriched_rows"] = arrow.num_rows
+            # The head is ready before its workers exist; pushing earlier fails with a DNS error.
+            wait_cache_available(job_name, args.timeout)
+            if IN_CLUSTER:
+                wait_pod_ready(f"{job_name}-cache-0")
+                endpoint = None
+            else:
+                pf, local_port = port_forward(job_name)
+                endpoint = f"grpc://localhost:{local_port}"
+            t_first = time.time()
+            for attempt in range(1, 61):
+                t_push = time.time()
+                try:
+                    client.write_to_data_cache(arrow, job_name, endpoint=endpoint)
+                    break
+                except Exception as e:  # pyarrow raises FlightInternalError
+                    if "dns error" not in str(e) or attempt == 60:
+                        raise
+                    time.sleep(5)
+            row["write_s"] = round(time.time() - t_push, 2)
+            if attempt > 1:
+                waited = time.time() - t_first - row["write_s"]
+                notes.append(f"push accepted on attempt {attempt}, {waited:.0f}s after the first try (worker DNS)")
+            end = time.time()
+            notes.append("collect overlaps cache start; push seals the row count")
+        wait_cache_available(job_name, args.timeout)
+        row["cache_ready_s"] = standalone_cache_ready_s(job_name)
+        row["time_to_data_s"] = round(end - start, 2)
+        row["total_s"] = row["time_to_data_s"]
+        notes.append("no read-back")
+    except Exception as e:  # record the failure instead of losing the run
+        notes.append(f"FAILED: {type(e).__name__}: {e}")
+        raise
+    finally:
+        row["notes"] = "; ".join(notes)
+        RESULTS.parent.mkdir(parents=True, exist_ok=True)
+        new = not RESULTS.exists()
+        with RESULTS.open("a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=FIELDS)
+            if new:
+                writer.writeheader()
+            writer.writerow(row)
+        print(json.dumps(row, indent=2, default=str))
+        if pf:
+            pf.terminate()
+        if deployed and not args.keep:
+            delete_standalone_cache(job_name)
+        if args.path == "pull" and not args.keep:
+            spark.sql(f"DROP TABLE IF EXISTS lake.bench.reviews_{tag} PURGE")
+        close_session(client, spark, before)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -498,9 +739,16 @@ def main() -> None:
     r.add_argument("--memory", default="2Gi", help="Spark driver and executor memory")
     r.add_argument("--timeout", type=int, default=3600)
     r.add_argument("--keep", action="store_true", help="keep the TrainJob and table")
+    r.add_argument(
+        "--no-trainjob",
+        action="store_true",
+        help="deploy the cache on its own as a LeaderWorkerSet and skip the trainers",
+    )
     args = parser.parse_args()
     if args.cmd == "generate":
         generate(args.rows, args.memory)
+    elif args.no_trainjob:
+        run_standalone(args)
     else:
         run(args)
 
