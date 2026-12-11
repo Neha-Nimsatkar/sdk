@@ -654,7 +654,6 @@ def run_standalone(args) -> None:
             start = time.time()
             enriched.writeTo(table).using("iceberg").createOrReplace()
             row["write_s"] = round(time.time() - start, 2)
-            row["enriched_rows"] = enriched.count()
             metadata_loc = spark.sql(
                 f"SELECT file FROM {table}.metadata_log_entries ORDER BY timestamp DESC LIMIT 1"
             ).collect()[0]["file"]
@@ -663,6 +662,7 @@ def run_standalone(args) -> None:
             )
             deployed = True
             end = wait_cache_available(job_name, args.timeout)
+            row["enriched_rows"] = enriched.count()  # after the clock stops
         else:
             start = time.time()
             deploy_standalone_cache(job_name, args.workers, "bench", "reviews")
@@ -680,20 +680,9 @@ def run_standalone(args) -> None:
             else:
                 pf, local_port = port_forward(job_name)
                 endpoint = f"grpc://localhost:{local_port}"
-            t_first = time.time()
-            for attempt in range(1, 61):
-                t_push = time.time()
-                try:
-                    client.write_to_data_cache(arrow, job_name, endpoint=endpoint)
-                    break
-                except Exception as e:  # pyarrow raises FlightInternalError
-                    if "dns error" not in str(e) or attempt == 60:
-                        raise
-                    time.sleep(5)
+            t_push = time.time()
+            client.write_to_data_cache(arrow, job_name, endpoint=endpoint)
             row["write_s"] = round(time.time() - t_push, 2)
-            if attempt > 1:
-                waited = time.time() - t_first - row["write_s"]
-                notes.append(f"push accepted on attempt {attempt}, {waited:.0f}s after the first try (worker DNS)")
             end = time.time()
             notes.append("collect overlaps cache start; push seals the row count")
         wait_cache_available(job_name, args.timeout)
