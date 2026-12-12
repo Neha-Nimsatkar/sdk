@@ -87,7 +87,7 @@ FIELDS = [
     "checksum_ok",
     "head_mem_peak_mib",
     "worker_mem_peak_mib",
-    "notes",
+    "empty_sealed_s", "sealed_s", "load_s", "notes",
 ]
 
 
@@ -614,11 +614,27 @@ def standalone_cache_ready_s(job_name: str) -> float:
     return round(utc(available["lastTransitionTime"]) - utc(lws["metadata"]["creationTimestamp"]), 2)
 
 
+def wait_cache_sealed(job_name: str, timeout: int = 300) -> float:
+    """Poll the head's /sealed once per second; return time.time() when it first answers 200.
+
+    kubectl get --raw exits 0 only on a 2xx answer; the pod answers 503 until sealed.
+    """
+    import subprocess as _sp
+
+    path = f"/api/v1/namespaces/{NAMESPACE}/pods/{job_name}-cache-0:8080/proxy/sealed"
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _sp.run(["kubectl", "get", "--raw", path], capture_output=True).returncode == 0:
+            return time.time()
+        time.sleep(1)
+    raise TimeoutError(f"{job_name}: cache not sealed after {timeout}s")
+
+
 def run_standalone(args) -> None:
     """Benchmark the cache on its own, without a TrainJob.
 
-    pull: clock starts before the Iceberg write, stops when the cache (started with the
-          table's METADATA_LOC) is Available.
+    pull: Iceberg write, then a cache started on the table; load time = time until the
+          cache is sealed minus the same for a cache loading an empty table.
     push: the empty cache is Available first; the clock covers the collect, then push and
           seal. The enriched data is persisted and counted before any timing.
     """
@@ -636,7 +652,8 @@ def run_standalone(args) -> None:
         train_job=job_name,
     )
     notes = ["no-trainjob: standalone LeaderWorkerSet", "layer2: enrichment persisted before timing"]
-    pf, deployed = None, False
+    pf, deployed, empty_deployed = None, False, False
+    empty_job = f"{job_name}-empty"
     spark_client = SparkClient(backend_config=KubernetesBackendConfig(namespace=NAMESPACE))
     before = {s.name for s in spark_client.list_sessions()}
 
@@ -654,18 +671,49 @@ def run_standalone(args) -> None:
 
         if args.path == "pull":
             table = f"lake.bench.reviews_{tag}"
+            empty_table = f"lake.bench.reviews_empty_{tag}"
             spark.sql("CREATE NAMESPACE IF NOT EXISTS lake.bench")
+
+            def latest_metadata(t):
+                return spark.sql(
+                    f"SELECT file FROM {t}.metadata_log_entries ORDER BY timestamp DESC LIMIT 1"
+                ).collect()[0]["file"]
+
+            # Baseline: a cache loading an EMPTY table (a cache with no table never seals).
+            # It is the fixed cost of starting a cache and loading something.
+            enriched.limit(0).writeTo(empty_table).using("iceberg").createOrReplace()
+            empty_loc = latest_metadata(empty_table)
+            t_empty = time.time()
+            deploy_standalone_cache(
+                empty_job, args.workers, "bench", f"reviews_empty_{tag}", empty_loc
+            )
+            empty_deployed = True
+            row["empty_sealed_s"] = round(wait_cache_sealed(empty_job) - t_empty, 2)
+            delete_standalone_cache(empty_job)
+            empty_deployed = False
+            # Wait until the baseline pods are really gone, so they do not hold the node's
+            # CPU while the next cache starts. This is not timed.
+            import subprocess as _sp
+
+            gone = [f"pod/{empty_job}-cache-0"] + [
+                f"pod/{empty_job}-cache-0-{n}" for n in range(1, args.workers + 1)
+            ]
+            _sp.run(["kubectl", "wait", "--for=delete", *gone, "--timeout=120s"],
+                    check=False, capture_output=True)
+
             start = time.time()
             enriched.writeTo(table).using("iceberg").createOrReplace()
             row["write_s"] = round(time.time() - start, 2)
-            metadata_loc = spark.sql(
-                f"SELECT file FROM {table}.metadata_log_entries ORDER BY timestamp DESC LIMIT 1"
-            ).collect()[0]["file"]
+            metadata_loc = latest_metadata(table)
+            t_deploy = time.time()
             deploy_standalone_cache(
                 job_name, args.workers, "bench", f"reviews_{tag}", metadata_loc
             )
             deployed = True
-            end = wait_cache_available(job_name, args.timeout)
+            end = wait_cache_sealed(job_name)
+            row["sealed_s"] = round(end - t_deploy, 2)
+            row["load_s"] = round(row["sealed_s"] - row["empty_sealed_s"], 2)
+            notes.append("pull: cost = Iceberg write + load; load = sealed time minus empty-table baseline")
         else:
             # Push: the cache is started and Available before any timing, so only the
             # collect and the push + seal are measured.
@@ -691,6 +739,8 @@ def run_standalone(args) -> None:
         row["cache_ready_s"] = standalone_cache_ready_s(job_name)
         row["time_to_data_s"] = round(end - start, 2)
         row["total_s"] = row["time_to_data_s"]
+        if args.path == "pull":
+            row["total_s"] = round(row["write_s"] + row["load_s"], 2)
         notes.append("no read-back")
     except Exception as e:  # record the failure instead of losing the run
         notes.append(f"FAILED: {type(e).__name__}: {e}")
@@ -698,6 +748,11 @@ def run_standalone(args) -> None:
     finally:
         row["notes"] = "; ".join(notes)
         RESULTS.parent.mkdir(parents=True, exist_ok=True)
+        if RESULTS.exists():
+            with RESULTS.open() as f:
+                header = f.readline().strip().split(",")
+            if header != FIELDS:
+                RESULTS.rename(RESULTS.with_name(f"results.{int(time.time())}.csv"))
         new = not RESULTS.exists()
         with RESULTS.open("a", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=FIELDS)
@@ -709,8 +764,11 @@ def run_standalone(args) -> None:
             pf.terminate()
         if deployed and not args.keep:
             delete_standalone_cache(job_name)
+        if empty_deployed and not args.keep:
+            delete_standalone_cache(empty_job)
         if args.path == "pull" and not args.keep:
             spark.sql(f"DROP TABLE IF EXISTS lake.bench.reviews_{tag} PURGE")
+            spark.sql(f"DROP TABLE IF EXISTS lake.bench.reviews_empty_{tag} PURGE")
         close_session(client, spark, before)
 
 
