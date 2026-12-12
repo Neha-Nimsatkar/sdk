@@ -619,8 +619,8 @@ def run_standalone(args) -> None:
 
     pull: clock starts before the Iceberg write, stops when the cache (started with the
           table's METADATA_LOC) is Available.
-    push: clock starts when the cache is created; Spark collects while it starts; stops
-          when push and seal have finished.
+    push: the empty cache is Available first; the clock covers the collect, then push and
+          seal. The enriched data is persisted and counted before any timing.
     """
     tag = f"r{args.rows}_w{args.workers}_{args.spark}_{args.run}"
     job_name = "sa-" + tag.replace("_", "-")
@@ -635,7 +635,7 @@ def run_standalone(args) -> None:
         run=args.run,
         train_job=job_name,
     )
-    notes = ["no-trainjob: standalone LeaderWorkerSet"]
+    notes = ["no-trainjob: standalone LeaderWorkerSet", "layer2: enrichment persisted before timing"]
     pf, deployed = None, False
     spark_client = SparkClient(backend_config=KubernetesBackendConfig(namespace=NAMESPACE))
     before = {s.name for s in spark_client.list_sessions()}
@@ -647,6 +647,10 @@ def run_standalone(args) -> None:
         enriched = enrich(spark, args.rows)
         if args.spark == "warm":
             spark.read.json(raw_path(args.rows)).count()  # warm-up, not timed
+        # Spark is lazy: persist + count make it do the enrichment now, so it is not
+        # counted in the timed steps below.
+        enriched = enriched.persist()
+        row["enriched_rows"] = enriched.count()
 
         if args.path == "pull":
             table = f"lake.bench.reviews_{tag}"
@@ -662,17 +666,11 @@ def run_standalone(args) -> None:
             )
             deployed = True
             end = wait_cache_available(job_name, args.timeout)
-            row["enriched_rows"] = enriched.count()  # after the clock stops
         else:
-            start = time.time()
+            # Push: the cache is started and Available before any timing, so only the
+            # collect and the push + seal are measured.
             deploy_standalone_cache(job_name, args.workers, "bench", "reviews")
             deployed = True
-            # Spark works while the cache starts; this overlap is what push is meant to give.
-            t_collect = time.time()
-            arrow = enriched.toArrow().cast(SCHEMA)
-            row["collect_s"] = round(time.time() - t_collect, 2)
-            row["enriched_rows"] = arrow.num_rows
-            # The head is ready before its workers exist; pushing earlier fails with a DNS error.
             wait_cache_available(job_name, args.timeout)
             if IN_CLUSTER:
                 wait_pod_ready(f"{job_name}-cache-0")
@@ -680,11 +678,15 @@ def run_standalone(args) -> None:
             else:
                 pf, local_port = port_forward(job_name)
                 endpoint = f"grpc://localhost:{local_port}"
+            t_collect = time.time()
+            arrow = enriched.toArrow().cast(SCHEMA)
+            row["collect_s"] = round(time.time() - t_collect, 2)
             t_push = time.time()
             client.write_to_data_cache(arrow, job_name, endpoint=endpoint)
             row["write_s"] = round(time.time() - t_push, 2)
             end = time.time()
-            notes.append("collect overlaps cache start; push seals the row count")
+            start = t_collect
+            notes.append("push: cache Available before timing; cost = collect + push and seal")
         wait_cache_available(job_name, args.timeout)
         row["cache_ready_s"] = standalone_cache_ready_s(job_name)
         row["time_to_data_s"] = round(end - start, 2)
