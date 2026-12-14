@@ -37,6 +37,8 @@ import socket
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -617,17 +619,54 @@ def standalone_cache_ready_s(job_name: str) -> float:
 def wait_cache_sealed(job_name: str, timeout: int = 300) -> float:
     """Poll the head's /sealed once per second; return time.time() when it first answers 200.
 
-    kubectl get --raw exits 0 only on a 2xx answer; the pod answers 503 until sealed.
+    Inside the cluster the head is asked directly over HTTP at its pod IP: looking up the name
+    of a pod that does not exist yet can be cached as "not found" and delay the first answer.
+    From a laptop the request goes through the Kubernetes API server. The head answers 503
+    until the cache is sealed.
     """
-    import subprocess as _sp
+    head = f"{job_name}-cache-0"
+    api_path = f"/api/v1/namespaces/{NAMESPACE}/pods/{head}:8080/proxy/sealed"
+    pod_ip: list[str] = []
 
-    path = f"/api/v1/namespaces/{NAMESPACE}/pods/{job_name}-cache-0:8080/proxy/sealed"
+    def sealed() -> bool:
+        if not IN_CLUSTER:
+            return subprocess.run(["kubectl", "get", "--raw", api_path], capture_output=True).returncode == 0
+        if not pod_ip:
+            r = subprocess.run(
+                ["kubectl", "get", "pod", head, "-n", NAMESPACE, "-o", "jsonpath={.status.podIP}"],
+                capture_output=True, text=True,
+            )
+            if r.returncode != 0 or not r.stdout.strip():
+                return False
+            pod_ip.append(r.stdout.strip())
+        try:
+            return urllib.request.urlopen(f"http://{pod_ip[0]}:8080/sealed", timeout=3).status == 200
+        except (urllib.error.URLError, OSError):  # 503, or not listening yet
+            return False
+
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if _sp.run(["kubectl", "get", "--raw", path], capture_output=True).returncode == 0:
+        if sealed():
             return time.time()
         time.sleep(1)
     raise TimeoutError(f"{job_name}: cache not sealed after {timeout}s")
+
+
+def wait_pods_gone(job_name: str, workers: int) -> None:
+    """Wait until the cache's pods are really gone, so they do not hold the node's CPU."""
+    gone = [f"pod/{job_name}-cache-0"] + [
+        f"pod/{job_name}-cache-0-{n}" for n in range(1, workers + 1)
+    ]
+    subprocess.run(
+        ["kubectl", "wait", "--for=delete", *gone, "-n", NAMESPACE, "--timeout=120s"], check=False
+    )
+
+
+def latest_metadata(spark, table: str) -> str:
+    """Location of the newest metadata file of an Iceberg table (the cache's METADATA_LOC)."""
+    return spark.sql(
+        f"SELECT file FROM {table}.metadata_log_entries ORDER BY timestamp DESC LIMIT 1"
+    ).collect()[0]["file"]
 
 
 def run_standalone(args) -> None:
@@ -674,15 +713,10 @@ def run_standalone(args) -> None:
             empty_table = f"lake.bench.reviews_empty_{tag}"
             spark.sql("CREATE NAMESPACE IF NOT EXISTS lake.bench")
 
-            def latest_metadata(t):
-                return spark.sql(
-                    f"SELECT file FROM {t}.metadata_log_entries ORDER BY timestamp DESC LIMIT 1"
-                ).collect()[0]["file"]
-
             # Baseline: a cache loading an EMPTY table (a cache with no table never seals).
             # It is the fixed cost of starting a cache and loading something.
             enriched.limit(0).writeTo(empty_table).using("iceberg").createOrReplace()
-            empty_loc = latest_metadata(empty_table)
+            empty_loc = latest_metadata(spark, empty_table)
             t_empty = time.time()
             deploy_standalone_cache(
                 empty_job, args.workers, "bench", f"reviews_empty_{tag}", empty_loc
@@ -693,18 +727,12 @@ def run_standalone(args) -> None:
             empty_deployed = False
             # Wait until the baseline pods are really gone, so they do not hold the node's
             # CPU while the next cache starts. This is not timed.
-            import subprocess as _sp
-
-            gone = [f"pod/{empty_job}-cache-0"] + [
-                f"pod/{empty_job}-cache-0-{n}" for n in range(1, args.workers + 1)
-            ]
-            _sp.run(["kubectl", "wait", "--for=delete", *gone, "--timeout=120s"],
-                    check=False, capture_output=True)
+            wait_pods_gone(empty_job, args.workers)  # not timed
 
             start = time.time()
             enriched.writeTo(table).using("iceberg").createOrReplace()
             row["write_s"] = round(time.time() - start, 2)
-            metadata_loc = latest_metadata(table)
+            metadata_loc = latest_metadata(spark, table)
             t_deploy = time.time()
             deploy_standalone_cache(
                 job_name, args.workers, "bench", f"reviews_{tag}", metadata_loc
