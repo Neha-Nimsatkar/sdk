@@ -796,8 +796,10 @@ def run_standalone(args) -> None:
             pf.terminate()
         if deployed and not args.keep:
             delete_standalone_cache(job_name)
+            wait_pods_gone(job_name, args.workers)  # so the next run does not compete for CPU
         if empty_deployed and not args.keep:
             delete_standalone_cache(empty_job)
+            wait_pods_gone(empty_job, args.workers)
         if args.path == "pull" and not args.keep:
             spark.sql(f"DROP TABLE IF EXISTS lake.bench.reviews_{tag} PURGE")
             spark.sql(f"DROP TABLE IF EXISTS lake.bench.reviews_empty_{tag} PURGE")
@@ -958,8 +960,10 @@ def run_cache_only(args) -> None:
         print(json.dumps(row, indent=2, default=str))
         if deployed and not args.keep:
             delete_standalone_cache(job_name)
+            wait_pods_gone(job_name, args.workers)  # so the next run does not compete for CPU
         if empty_deployed and not args.keep:
             delete_standalone_cache(empty_job)
+            wait_pods_gone(empty_job, args.workers)
 
 
 def main() -> None:
