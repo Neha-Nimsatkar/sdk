@@ -42,6 +42,8 @@ import urllib.request
 
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.flight as flight
+import pyarrow.parquet as pq
 from pyspark.sql import functions as F  # noqa: N812
 from spark_seaweed import CONF, IMAGE as DEFAULT_SPARK_IMAGE
 
@@ -51,6 +53,8 @@ from kubeflow.trainer import CustomTrainer, DataCacheInitializer, Initializer, T
 
 NAMESPACE = os.getenv("NAMESPACE", "default")
 RESULTS = Path(os.getenv("RESULTS_CSV", "results/results.csv"))
+LAYER1_DIR = RESULTS.parent / "layer1"  # data saved once by `prepare`
+CACHE_PORT = 50051
 IN_CLUSTER = bool(os.getenv("KUBERNETES_SERVICE_HOST"))
 SPARK_IMAGE = os.getenv("SPARK_IMAGE", DEFAULT_SPARK_IMAGE)  # registry path on a real cluster
 # Sizing knobs, so the same harness runs on a laptop and on a small CI machine.
@@ -800,12 +804,173 @@ def run_standalone(args) -> None:
         close_session(client, spark, before)
 
 
+def layer1_meta(rows: int) -> dict:
+    """What `prepare` saved for this size: row count and the two Iceberg tables."""
+    path = LAYER1_DIR / f"meta_{rows}.json"
+    if not path.exists():
+        raise SystemExit(f"{path} not found: run `benchmark.py prepare --rows {rows}` first")
+    return json.loads(path.read_text())
+
+
+def prepare(rows: int, memory: str) -> None:
+    """Layer 1 setup, once per size: the fixed enriched data as Parquet, and the same data
+    (plus an empty copy for the baseline) as Iceberg tables."""
+    spark_client = SparkClient(backend_config=KubernetesBackendConfig(namespace=NAMESPACE))
+    before = {s.name for s in spark_client.list_sessions()}
+    client, spark = spark_session(memory)
+    try:
+        enriched = enrich(spark, rows).persist()
+        meta = {"rows": enriched.count()}
+        spark.sql("CREATE NAMESPACE IF NOT EXISTS lake.bench")
+        for key, name, frame in (
+            ("table", f"reviews_{rows}", enriched),
+            ("empty", f"reviews_empty_{rows}", enriched.limit(0)),
+        ):
+            frame.writeTo(f"lake.bench.{name}").using("iceberg").createOrReplace()
+            meta[key] = {"name": name, "metadata_loc": latest_metadata(spark, f"lake.bench.{name}")}
+        LAYER1_DIR.mkdir(parents=True, exist_ok=True)
+        pq.write_table(enriched.toArrow().cast(SCHEMA), LAYER1_DIR / f"enriched_{rows}.parquet")
+        (LAYER1_DIR / f"meta_{rows}.json").write_text(json.dumps(meta, indent=2))
+        print(json.dumps(meta, indent=2))
+    finally:
+        close_session(client, spark, before)
+
+
+def wait_workers_resolve(job_name: str, workers: int, timeout: int = 120) -> None:
+    """Wait until the worker pod names resolve in DNS: the head connects to them by name."""
+    deadline = time.time() + timeout
+    for n in range(1, workers + 1):
+        name = f"{job_name}-cache-0-{n}.{job_name}-cache.{NAMESPACE}"
+        while True:
+            try:
+                socket.getaddrinfo(name, CACHE_PORT)
+                break
+            except socket.gaierror:
+                if time.time() > deadline:
+                    raise TimeoutError(f"{name} does not resolve after {timeout}s")
+                time.sleep(1)
+
+
+def flight_client(job_name: str):
+    """Arrow Flight client for the cache's head, through its Service (as the SDK does)."""
+    return flight.connect(f"grpc://{job_name}-cache-service.{NAMESPACE}.svc:{CACHE_PORT}")
+
+
+def cache_status(client) -> dict:
+    """The head's status action: {"sealed": bool, "rows": int}."""
+    options = flight.FlightCallOptions(timeout=10)
+    (result,) = client.do_action(flight.Action("status", b""), options)
+    return json.loads(result.body.to_pybytes())
+
+
+def run_cache_only(args) -> None:
+    """Layer 1: the cache alone, no Spark and no TrainJob. Run it from a pod in the cluster.
+
+    push: the empty cache is Available and its worker names resolve; the clock covers
+          do_put and seal.
+    pull: a cache started on the Iceberg table; load time = time until /sealed answers 200
+          minus the same for an empty table, both from the moment the cache is created.
+    The data comes from `prepare`. The row count is checked with the head's status action.
+    """
+    if not IN_CLUSTER:
+        raise SystemExit("run this from a pod in the cluster (no port-forward)")
+    meta = layer1_meta(args.rows)
+    tag = f"r{args.rows}_w{args.workers}_{args.run}"
+    job_name = "co-" + tag.replace("_", "-")
+    empty_job = f"{job_name}-empty"
+    row = dict.fromkeys(FIELDS, "")
+    row.update(
+        timestamp_utc=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        path=args.path,
+        raw_rows=args.rows,
+        enriched_rows=meta["rows"],
+        cache_workers=args.workers,
+        trainer_nodes=0,
+        spark="none",
+        run=args.run,
+        train_job=job_name,
+    )
+    notes = ["no-spark: cache alone, run from a pod", "layer1: data saved by prepare"]
+    deployed, empty_deployed = False, False
+    try:
+        if args.path == "pull":
+            # Baseline: a cache loading an EMPTY table (a cache with no table never seals).
+            t_empty = time.time()
+            deploy_standalone_cache(
+                empty_job, args.workers, "bench", meta["empty"]["name"], meta["empty"]["metadata_loc"]
+            )
+            empty_deployed = True
+            row["empty_sealed_s"] = round(wait_cache_sealed(empty_job) - t_empty, 2)
+            delete_standalone_cache(empty_job)
+            empty_deployed = False
+            wait_pods_gone(empty_job, args.workers)  # not timed
+            t_deploy = time.time()
+            deploy_standalone_cache(
+                job_name, args.workers, "bench", meta["table"]["name"], meta["table"]["metadata_loc"]
+            )
+            deployed = True
+            row["sealed_s"] = round(wait_cache_sealed(job_name) - t_deploy, 2)
+            row["load_s"] = round(row["sealed_s"] - row["empty_sealed_s"], 2)
+            row["time_to_data_s"] = row["sealed_s"]
+            row["total_s"] = row["load_s"]
+            notes.append("pull: load = sealed time minus empty-table baseline")
+            wait_cache_available(job_name, args.timeout)
+        else:
+            table = pq.read_table(LAYER1_DIR / f"enriched_{args.rows}.parquet")  # not timed
+            deploy_standalone_cache(job_name, args.workers, "bench", "reviews")
+            deployed = True
+            wait_cache_available(job_name, args.timeout)
+            wait_pod_ready(f"{job_name}-cache-0")
+            wait_workers_resolve(job_name, args.workers)
+            client = flight_client(job_name)
+            t_push = time.time()
+            writer, _ = client.do_put(flight.FlightDescriptor.for_path("push"), table.schema)
+            writer.write_table(table, max_chunksize=10_000)
+            writer.close()
+            list(client.do_action(flight.Action("seal", b"")))
+            row["write_s"] = round(time.time() - t_push, 2)
+            row["time_to_data_s"] = row["write_s"]
+            row["total_s"] = row["write_s"]
+            notes.append("push: cache Available and workers resolving before timing; do_put + seal")
+        row["cache_ready_s"] = standalone_cache_ready_s(job_name)
+        status = cache_status(flight_client(job_name))
+        notes.append(f"status: sealed={status['sealed']}, rows={status['rows']}, expected {meta['rows']}")
+        if not status["sealed"] or status["rows"] != meta["rows"]:
+            raise RuntimeError(f"status check failed: {status}")
+        notes.append("no read-back")
+    except Exception as e:  # record the failure instead of losing the run
+        notes.append(f"FAILED: {type(e).__name__}: {e}")
+        raise
+    finally:
+        row["notes"] = "; ".join(notes)
+        RESULTS.parent.mkdir(parents=True, exist_ok=True)
+        if RESULTS.exists():
+            with RESULTS.open() as f:
+                header = f.readline().strip().split(",")
+            if header != FIELDS:
+                RESULTS.rename(RESULTS.with_name(f"results.{int(time.time())}.csv"))
+        new = not RESULTS.exists()
+        with RESULTS.open("a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=FIELDS)
+            if new:
+                writer.writeheader()
+            writer.writerow(row)
+        print(json.dumps(row, indent=2, default=str))
+        if deployed and not args.keep:
+            delete_standalone_cache(job_name)
+        if empty_deployed and not args.keep:
+            delete_standalone_cache(empty_job)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
     gen = sub.add_parser("generate")
     gen.add_argument("--rows", type=int, required=True)
     gen.add_argument("--memory", default="2Gi")
+    prep = sub.add_parser("prepare")
+    prep.add_argument("--rows", type=int, required=True)
+    prep.add_argument("--memory", default="2Gi")
     r = sub.add_parser("run")
     r.add_argument("--path", choices=["pull", "push"], required=True)
     r.add_argument("--rows", type=int, required=True)
@@ -821,9 +986,18 @@ def main() -> None:
         action="store_true",
         help="deploy the cache on its own as a LeaderWorkerSet and skip the trainers",
     )
+    r.add_argument(
+        "--no-spark",
+        action="store_true",
+        help="layer 1: the cache alone, from a pod, using the data saved by prepare",
+    )
     args = parser.parse_args()
     if args.cmd == "generate":
         generate(args.rows, args.memory)
+    elif args.cmd == "prepare":
+        prepare(args.rows, args.memory)
+    elif args.no_spark:
+        run_cache_only(args)
     elif args.no_trainjob:
         run_standalone(args)
     else:
